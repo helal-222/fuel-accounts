@@ -18,6 +18,8 @@ jobs:
         with:
           flutter-version: '3.16.0'
           channel: 'stable'
+      - name: Generate Android files
+        run: flutter create --org com.helal --project-name fuel_accounts .
       - run: flutter pub get
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
