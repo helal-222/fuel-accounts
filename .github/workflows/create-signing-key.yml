@@ -1,0 +1,47 @@
+
+name: Create Hilal Signing Key
+
+on:
+  workflow_dispatch:
+
+jobs:
+  create-key:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: '17'
+
+      - name: Generate signing key
+        env:
+          STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Signing passwords are missing."
+            exit 1
+          fi
+
+          mkdir -p signing
+
+          keytool -genkeypair \
+            -v \
+            -keystore signing/helal22-upload.jks \
+            -storetype JKS \
+            -alias helal22 \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -storepass "$STORE_PASSWORD" \
+            -keypass "$KEY_PASSWORD" \
+            -dname "CN=Helal22, OU=App, O=Helal22, L=Sanaa, ST=Sanaa, C=YE"
+
+      - name: Save encrypted signing key
+        uses: actions/upload-artifact@v4
+        with:
+          name: helal22-signing-key
+          path: signing/helal22-upload.jks
+          retention-days: 90
