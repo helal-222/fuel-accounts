@@ -1,14 +1,20 @@
 
-name: Build APK
+name: Build Hilal APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: ["main", "master"]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
+
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      ANDROID_KEY_ALIAS: helal22
 
     steps:
       - name: Checkout repository
@@ -17,17 +23,83 @@ jobs:
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
-          distribution: 'zulu'
+          distribution: zulu
           java-version: '17'
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.19.0'
-          channel: 'stable'
+          channel: stable
 
       - name: Generate Android files
-        run: flutter create --org com.helal --project-name fuel_accounts .
+        run: flutter create --org com.helal22 --project-name app .
+
+      - name: Configure app identity and signing
+        run: |
+          python3 - <<'PY'
+          import re
+
+          path = "android/app/build.gradle"
+          with open(path, "r") as f:
+              content = f.read()
+
+          content = re.sub(
+              r'namespace\s*[= ]+\s*["\'][^"\']+["\']',
+              'namespace "com.helal22.app"',
+              content
+          )
+          content = re.sub(
+              r'applicationId\s*[= ]+\s*["\'][^"\']+["\']',
+              'applicationId "com.helal22.app"',
+              content
+          )
+
+          signing = '''
+              signingConfigs {
+                  release {
+                      storeFile file("helal22-upload.jks")
+                      storePassword System.getenv("ANDROID_STORE_PASSWORD")
+                      keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                      keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+                  }
+              }
+
+          '''
+
+          if "signingConfigs {" not in content:
+              content = content.replace("    buildTypes {", signing + "    buildTypes {", 1)
+
+          content = re.sub(
+              r'signingConfig\s+signingConfigs\.debug',
+              'signingConfig signingConfigs.release',
+              content
+          )
+
+          with open(path, "w") as f:
+              f.write(content)
+
+          manifest = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest, "r") as f:
+              xml = f.read()
+
+          xml = re.sub(
+              r'android:label="[^"]*"',
+              'android:label="هلال"',
+              xml
+          )
+
+          with open(manifest, "w") as f:
+              f.write(xml)
+          PY
+
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_STORE_PASSWORD" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Signing secrets are missing."
+            exit 1
+          fi
+
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/helal22-upload.jks
+          test -s android/app/helal22-upload.jks
 
       - name: Fix Android SDK Version
         run: |
@@ -40,7 +112,6 @@ jobs:
         run: |
           cat >> android/build.gradle <<'EOF'
 
-          // Fix duplicate Kotlin standard library classes
           allprojects {
               configurations.configureEach {
                   exclude group: 'org.jetbrains.kotlin', module: 'kotlin-stdlib-jdk7'
@@ -52,11 +123,11 @@ jobs:
       - name: Get Flutter dependencies
         run: flutter pub get
 
-      - name: Build Release APK
+      - name: Build Signed Release APK
         run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: release-apk
+          name: helal22-release-apk
           path: build/app/outputs/flutter-apk/app-release.apk
