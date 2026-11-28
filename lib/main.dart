@@ -33,9 +33,7 @@ class MyApp extends StatelessWidget {
       ],
       theme: ThemeData(
         useMaterial3: true,
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF087F72),
-        ),
+        colorSchemeSeed: const Color(0xFF087F72),
         scaffoldBackgroundColor: const Color(0xFFF4F7F8),
         appBarTheme: const AppBarTheme(
           centerTitle: true,
@@ -52,14 +50,14 @@ class MyApp extends StatelessWidget {
   }
 }
 
-// قاعدة البيانات مع الحفاظ على العمليات القديمة
+// قاعدة البيانات والترقية مع الحفاظ على العمليات القديمة
 class AppDatabase {
   static Future<Database> open() async {
     final path = await getDatabasesPath();
 
     return openDatabase(
       p.join(path, 'accounts.db'),
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE transactions(
@@ -68,23 +66,15 @@ class AppDatabase {
             date TEXT,
             recipient TEXT,
             station TEXT,
-            type TEXT
+            type TEXT,
+            account TEXT,
+            item TEXT,
+            time TEXT,
+            notes TEXT
           )
         ''');
 
-        await db.execute('''
-          CREATE TABLE stations(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE
-          )
-        ''');
-
-        await db.execute('''
-          CREATE TABLE recipients(
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT UNIQUE
-          )
-        ''');
+        await createExtraTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -102,10 +92,88 @@ class AppDatabase {
             )
           ''');
         }
+
+        if (oldVersion < 3) {
+          await addColumn(db, 'account', 'TEXT');
+          await addColumn(db, 'item', 'TEXT');
+          await addColumn(db, 'time', 'TEXT');
+          await addColumn(db, 'notes', 'TEXT');
+
+          await db.execute('''
+            UPDATE transactions
+            SET account = station
+            WHERE account IS NULL OR account = ''
+          ''');
+
+          await createExtraTables(db);
+
+          await db.execute('''
+            INSERT OR IGNORE INTO accounts(name)
+            SELECT DISTINCT station FROM transactions
+            WHERE station IS NOT NULL AND station != ''
+          ''');
+        }
       },
     );
   }
+
+  static Future<void> addColumn(
+    DatabaseExecutor db,
+    String name,
+    String type,
+  ) async {
+    final columns = await db.rawQuery('PRAGMA table_info(transactions)');
+    final exists = columns.any((c) => c['name'] == name);
+
+    if (!exists) {
+      await db.execute('ALTER TABLE transactions ADD COLUMN $name $type');
+    }
+  }
+
+  static Future<void> createExtraTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS accounts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS items(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stations(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS recipients(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE
+      )
+    ''');
+
+    await db.insert(
+      'items',
+      {'name': 'بترول'},
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+
+    await db.insert(
+      'items',
+      {'name': 'ديزل'},
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
 }
+
+// التنقل الرئيسي
 class MainNavigationScreen extends StatefulWidget {
   const MainNavigationScreen({super.key});
 
@@ -114,20 +182,23 @@ class MainNavigationScreen extends StatefulWidget {
       _MainNavigationScreenState();
 }
 
-class _MainNavigationScreenState
-    extends State<MainNavigationScreen> {
+class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int selected = 0;
 
   final pages = const [
     HomeScreen(),
     AccountsScreen(),
     ReportsScreen(),
+    SettingsScreen(),
   ];
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: pages[selected],
+      body: IndexedStack(
+        index: selected,
+        children: pages,
+      ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: selected,
         onDestinationSelected: (i) {
@@ -141,20 +212,21 @@ class _MainNavigationScreenState
           ),
           NavigationDestination(
             icon: Icon(Icons.account_balance_wallet_outlined),
-            selectedIcon: Icon(Icons.account_balance_wallet),
             label: 'الحسابات',
           ),
           NavigationDestination(
             icon: Icon(Icons.bar_chart_outlined),
-            selectedIcon: Icon(Icons.bar_chart),
             label: 'التقارير',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            label: 'الإعدادات',
           ),
         ],
       ),
     );
   }
 }
-
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -168,7 +240,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   double get balance => transactions.fold(
         0,
-        (sum, t) => sum + (t['quantity'] as num).toDouble(),
+        (s, t) => s + (t['quantity'] as num).toDouble(),
       );
 
   double get incoming => transactions
@@ -189,7 +261,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final db = await AppDatabase.open();
     final rows = await db.query(
       'transactions',
-      orderBy: 'date DESC, id DESC',
+      orderBy: 'id DESC',
     );
 
     if (!mounted) return;
@@ -209,52 +281,6 @@ class _HomeScreenState extends State<HomeScreen> {
     await load();
   }
 
-  Future<void> exportExcel() async {
-    if (transactions.isEmpty) {
-      message('لا توجد عمليات للتصدير');
-      return;
-    }
-
-    final excel = Excel.createExcel();
-    final sheet = excel['تقرير الحسابات'];
-
-    sheet.appendRow([
-      TextCellValue('التاريخ'),
-      TextCellValue('المستلم'),
-      TextCellValue('المحطة'),
-      TextCellValue('النوع'),
-      TextCellValue('الكمية'),
-    ]);
-
-    for (final t in transactions) {
-      sheet.appendRow([
-        TextCellValue('${t['date']}'),
-        TextCellValue('${t['recipient']}'),
-        TextCellValue('${t['station']}'),
-        TextCellValue('${t['type']}'),
-        DoubleCellValue((t['quantity'] as num).toDouble()),
-      ]);
-    }
-
-    final bytes = excel.save();
-    if (bytes == null) return;
-
-    final dir = await getTemporaryDirectory();
-    final file = File('${dir.path}/fuel_accounts.xlsx');
-    await file.writeAsBytes(bytes);
-
-    await Share.shareXFiles(
-      [XFile(file.path)],
-      text: 'تقرير حساباتي',
-    );
-  }
-
-  void message(String value) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(value)),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     final fmt = NumberFormat('#,##0.##');
@@ -265,13 +291,6 @@ class _HomeScreenState extends State<HomeScreen> {
           'حساباتي',
           style: TextStyle(fontWeight: FontWeight.bold),
         ),
-        actions: [
-          IconButton(
-            tooltip: 'تصدير Excel',
-            onPressed: exportExcel,
-            icon: const Icon(Icons.file_download_outlined),
-          ),
-        ],
       ),
       body: loading
           ? const Center(child: CircularProgressIndicator())
@@ -321,7 +340,6 @@ class _HomeScreenState extends State<HomeScreen> {
                           incoming,
                           Colors.green,
                           Icons.south_west,
-                          fmt,
                         ),
                       ),
                       const SizedBox(width: 12),
@@ -331,7 +349,6 @@ class _HomeScreenState extends State<HomeScreen> {
                           outgoing,
                           Colors.red,
                           Icons.north_east,
-                          fmt,
                         ),
                       ),
                     ],
@@ -360,38 +377,30 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ...transactions.map((t) {
                     final q = (t['quantity'] as num).toDouble();
-                    final positive = q >= 0;
 
                     return Card(
                       margin: const EdgeInsets.only(bottom: 9),
                       child: ListTile(
                         leading: CircleAvatar(
-                          backgroundColor: positive
+                          backgroundColor: q >= 0
                               ? Colors.green.shade50
                               : Colors.red.shade50,
                           child: Icon(
-                            positive
+                            q >= 0
                                 ? Icons.arrow_downward
                                 : Icons.arrow_upward,
-                            color: positive
-                                ? Colors.green
-                                : Colors.red,
+                            color: q >= 0 ? Colors.green : Colors.red,
                           ),
                         ),
-                        title: Text(
-                          '${t['recipient']}',
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
+                        title: Text('${t['recipient']}'),
                         subtitle: Text(
-                          '${t['station']} • ${t['date']}',
+                          '${t['account'] ?? t['station']} • ${t['date']}',
                         ),
                         trailing: Text(
                           '${fmt.format(q)} لتر',
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
-                            color: positive ? Colors.green : Colors.red,
+                            color: q >= 0 ? Colors.green : Colors.red,
                           ),
                         ),
                         onTap: () async {
@@ -461,7 +470,6 @@ Widget summaryCard(
   double value,
   Color color,
   IconData icon,
-  NumberFormat fmt,
 ) {
   return Card(
     child: Padding(
@@ -473,7 +481,7 @@ Widget summaryCard(
           Text(title),
           const SizedBox(height: 5),
           Text(
-            fmt.format(value),
+            NumberFormat('#,##0.##').format(value),
             style: TextStyle(
               color: color,
               fontWeight: FontWeight.bold,
@@ -486,6 +494,8 @@ Widget summaryCard(
     ),
   );
 }
+
+// شاشة الحسابات والمحطات
 class AccountsScreen extends StatefulWidget {
   const AccountsScreen({super.key});
 
@@ -494,8 +504,8 @@ class AccountsScreen extends StatefulWidget {
 }
 
 class _AccountsScreenState extends State<AccountsScreen> {
-  List<Map<String, dynamic>> transactions = [];
-  String filter = 'المحطات';
+  List<Map<String, dynamic>> accounts = [];
+  String filter = 'الحسابات';
   bool loading = true;
 
   @override
@@ -506,14 +516,12 @@ class _AccountsScreenState extends State<AccountsScreen> {
 
   Future<void> load() async {
     final db = await AppDatabase.open();
-    final rows = await db.query(
-      'transactions',
-      orderBy: 'date DESC',
-    );
+    final table = filter == 'الحسابات' ? 'accounts' : 'stations';
+    final rows = await db.query(table, orderBy: 'name');
 
     if (!mounted) return;
     setState(() {
-      transactions = rows;
+      accounts = rows;
       loading = false;
     });
   }
@@ -524,12 +532,12 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final name = await showDialog<String>(
       context: context,
       builder: (_) => AlertDialog(
-        title: Text('إضافة ${filter == 'المحطات' ? 'محطة' : 'مستلم'}'),
+        title: Text('إضافة $filter جديد'),
         content: TextField(
           controller: controller,
           autofocus: true,
           decoration: const InputDecoration(
-            labelText: 'الاسم',
+            labelText: 'اسم الحساب',
           ),
         ),
         actions: [
@@ -538,156 +546,113 @@ class _AccountsScreenState extends State<AccountsScreen> {
             child: const Text('إلغاء'),
           ),
           FilledButton(
-            onPressed: () {
-              Navigator.pop(context, controller.text.trim());
-            },
-            child: const Text('إضافة'),
+            onPressed: () =>
+                Navigator.pop(context, controller.text.trim()),
+            child: const Text('حفظ'),
           ),
         ],
       ),
     );
 
+    controller.dispose();
+
     if (name == null || name.isEmpty) return;
 
     final db = await AppDatabase.open();
-    final table = filter == 'المحطات' ? 'stations' : 'recipients';
+    final table = filter == 'الحسابات' ? 'accounts' : 'stations';
 
-    try {
-      await db.insert(
-        table,
-        {'name': name},
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
+    await db.insert(
+      table,
+      {'name': name},
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('تمت إضافة الاسم')),
-        );
-      }
-    } catch (_) {}
-
-    controller.dispose();
+    await load();
   }
 
   @override
   Widget build(BuildContext context) {
-    final names = <String>{};
-
-    for (final t in transactions) {
-      final value = filter == 'المحطات'
-          ? t['station']
-          : t['recipient'];
-
-      if (value != null && value.toString().trim().isNotEmpty) {
-        names.add(value.toString());
-      }
-    }
-
     return Scaffold(
       appBar: AppBar(title: const Text('الحسابات')),
-      body: loading
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: SegmentedButton<String>(
-                    segments: const [
-                      ButtonSegment(
-                        value: 'المحطات',
-                        label: Text('المحطات'),
-                        icon: Icon(Icons.local_gas_station),
-                      ),
-                      ButtonSegment(
-                        value: 'المستلمون',
-                        label: Text('المستلمون'),
-                        icon: Icon(Icons.people),
-                      ),
-                    ],
-                    selected: {filter},
-                    onSelectionChanged: (s) {
-                      setState(() => filter = s.first);
-                    },
-                  ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'الحسابات',
+                  label: Text('الحسابات'),
+                  icon: Icon(Icons.account_balance_wallet),
                 ),
-                Expanded(
-                  child: names.isEmpty
-                      ? const Center(
-                          child: Text('لا توجد حسابات مسجلة بعد'),
-                        )
-                      : ListView(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                          ),
-                          children: names.map((name) {
-                            final related = transactions.where((t) {
-                              final value = filter == 'المحطات'
-                                  ? t['station']
-                                  : t['recipient'];
-                              return value.toString() == name;
-                            }).toList();
-
-                            final total = related.fold<double>(
-                              0,
-                              (sum, t) =>
-                                  sum +
-                                  (t['quantity'] as num).toDouble(),
-                            );
-
-                            return Card(
-                              child: ListTile(
-                                leading: CircleAvatar(
-                                  child: Icon(
-                                    filter == 'المحطات'
-                                        ? Icons.local_gas_station
-                                        : Icons.person,
-                                  ),
-                                ),
-                                title: Text(
-                                  name,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                                subtitle: Text(
-                                  '${related.length} عملية',
-                                ),
-                                trailing: Text(
-                                  '${NumberFormat('#,##0.##').format(total)} لتر',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    color: total < 0
-                                        ? Colors.red
-                                        : Colors.green,
-                                  ),
-                                ),
-                                onTap: () {
-                                  Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (_) => AccountDetailsScreen(
-                                        name: name,
-                                        isStation: filter == 'المحطات',
-                                      ),
-                                    ),
-                                  );
-                                },
-                              ),
-                            );
-                          }).toList(),
-                        ),
+                ButtonSegment(
+                  value: 'المحطات',
+                  label: Text('المحطات'),
+                  icon: Icon(Icons.local_gas_station),
                 ),
               ],
+              selected: {filter},
+              onSelectionChanged: (s) {
+                setState(() {
+                  filter = s.first;
+                  loading = true;
+                });
+                load();
+              },
             ),
+          ),
+          Expanded(
+            child: loading
+                ? const Center(child: CircularProgressIndicator())
+                : accounts.isEmpty
+                    ? const Center(
+                        child: Text('لا توجد حسابات بعد'),
+                      )
+                    : ListView.builder(
+                        padding: const EdgeInsets.all(12),
+                        itemCount: accounts.length,
+                        itemBuilder: (context, i) {
+                          final account = accounts[i];
+                          final name = account['name'].toString();
+
+                          return Card(
+                            child: ListTile(
+                              leading: const CircleAvatar(
+                                child: Icon(Icons.account_balance),
+                              ),
+                              title: Text(
+                                name,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                              trailing: const Icon(Icons.chevron_left),
+                              onTap: () {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => AccountDetailsScreen(
+                                      name: name,
+                                      isStation: filter == 'المحطات',
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          );
+                        },
+                      ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: addAccount,
         icon: const Icon(Icons.add),
-        label: const Text('إضافة اسم'),
+        label: const Text('إضافة حساب'),
       ),
     );
   }
 }
-
 class AccountDetailsScreen extends StatelessWidget {
   final String name;
   final bool isStation;
@@ -698,86 +663,117 @@ class AccountDetailsScreen extends StatelessWidget {
     required this.isStation,
   });
 
+  Future<List<Map<String, dynamic>>> getRows() async {
+    final db = await AppDatabase.open();
+    return db.query(
+      'transactions',
+      where: '${isStation ? 'station' : 'account'} = ?',
+      whereArgs: [name],
+      orderBy: 'date DESC, id DESC',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: Text(name)),
-      body: FutureBuilder<Database>(
-        future: AppDatabase.open(),
+      body: FutureBuilder<List<Map<String, dynamic>>>(
+        future: getRows(),
         builder: (context, snapshot) {
           if (!snapshot.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
 
-          return FutureBuilder<List<Map<String, dynamic>>>(
-            future: snapshot.data!.query(
-              'transactions',
-              where: '${isStation ? 'station' : 'recipient'} = ?',
-              whereArgs: [name],
-              orderBy: 'date DESC, id DESC',
-            ),
-            builder: (context, data) {
-              if (!data.hasData) {
-                return const Center(
-                  child: CircularProgressIndicator(),
-                );
-              }
+          final rows = snapshot.data!;
+          final total = rows.fold<double>(
+            0,
+            (s, t) => s + (t['quantity'] as num).toDouble(),
+          );
 
-              final rows = data.data!;
-              final total = rows.fold<double>(
-                0,
-                (sum, t) =>
-                    sum + (t['quantity'] as num).toDouble(),
-              );
-
-              return ListView(
-                padding: const EdgeInsets.all(16),
-                children: [
-                  Card(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Column(
-                        children: [
-                          const Text('الرصيد'),
-                          const SizedBox(height: 8),
-                          Text(
-                            '${NumberFormat('#,##0.##').format(total)} لتر',
-                            style: const TextStyle(
-                              fontSize: 26,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 12),
-                  ...rows.map((t) {
-                    final q = (t['quantity'] as num).toDouble();
-
-                    return Card(
-                      child: ListTile(
-                        title: Text('${t['type']}'),
-                        subtitle: Text('${t['date']}'),
-                        trailing: Text(
-                          '${NumberFormat('#,##0.##').format(q)} لتر',
-                          style: TextStyle(
-                            color: q < 0 ? Colors.red : Colors.green,
-                            fontWeight: FontWeight.bold,
-                          ),
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    children: [
+                      const Text('رصيد الحساب'),
+                      const SizedBox(height: 8),
+                      Text(
+                        '${NumberFormat('#,##0.##').format(total)} لتر',
+                        style: const TextStyle(
+                          fontSize: 26,
+                          fontWeight: FontWeight.bold,
                         ),
                       ),
-                    );
-                  }),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 15),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'العمليات',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'مشاركة كشف الحساب',
+                    onPressed: () async {
+                      await shareAccount(context, name, rows);
+                    },
+                    icon: const Icon(Icons.share),
+                  ),
                 ],
-              );
-            },
+              ),
+              if (rows.isEmpty)
+                const Center(child: Text('لا توجد عمليات')),
+              ...rows.map((t) {
+                final q = (t['quantity'] as num).toDouble();
+
+                return Card(
+                  child: ListTile(
+                    title: Text('${t['recipient']}'),
+                    subtitle: Text(
+                      '${t['date']} ${t['time'] ?? ''}\n'
+                      '${t['item'] ?? ''} • ${t['notes'] ?? ''}',
+                    ),
+                    isThreeLine: true,
+                    trailing: Text(
+                      '${NumberFormat('#,##0.##').format(q)} لتر',
+                      style: TextStyle(
+                        color: q < 0 ? Colors.red : Colors.green,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    onLongPress: () async {
+                      await Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => AddTransactionScreen(
+                            existing: t,
+                          ),
+                        ),
+                      );
+                      (context as Element).markNeedsBuild();
+                    },
+                  ),
+                );
+              }),
+            ],
           );
         },
       ),
     );
   }
 }
+
+// إضافة وتعديل العمليات
 class AddTransactionScreen extends StatefulWidget {
   final Map<String, dynamic>? existing;
 
@@ -791,65 +787,93 @@ class AddTransactionScreen extends StatefulWidget {
 class _AddTransactionScreenState extends State<AddTransactionScreen> {
   final quantityController = TextEditingController();
   final recipientController = TextEditingController();
-  final stationController = TextEditingController();
+  final notesController = TextEditingController();
 
   String type = 'صرف';
-  late DateTime selectedDate;
+  String? account;
+  String? station;
+  String item = 'بترول';
 
+  DateTime selectedDate = DateTime.now();
+  TimeOfDay selectedTime = TimeOfDay.now();
+
+  List<String> accounts = [];
   List<String> stations = [];
-  List<String> recipients = [];
+  List<String> items = [];
+  List<String> suggestions = [];
+
   bool loading = true;
 
   @override
   void initState() {
     super.initState();
 
-    selectedDate = DateTime.now();
+    final t = widget.existing;
 
-    if (widget.existing != null) {
-      final t = widget.existing!;
+    if (t != null) {
       quantityController.text =
           (t['quantity'] as num).abs().toString();
-      recipientController.text = '${t['recipient']}';
-      stationController.text = '${t['station']}';
+      recipientController.text = '${t['recipient'] ?? ''}';
+      notesController.text = '${t['notes'] ?? ''}';
       type = (t['quantity'] as num) < 0 ? 'صرف' : 'وارد';
+      account = t['account']?.toString();
+      station = t['station']?.toString();
+      item = t['item']?.toString() ?? 'بترول';
 
       try {
         selectedDate = DateTime.parse('${t['date']}');
       } catch (_) {}
+
+      try {
+        final parts = '${t['time'] ?? ''}'.split(':');
+        if (parts.length == 2) {
+          selectedTime = TimeOfDay(
+            hour: int.parse(parts[0]),
+            minute: int.parse(parts[1]),
+          );
+        }
+      } catch (_) {}
     }
 
-    loadNames();
+    loadLists();
   }
 
-  Future<void> loadNames() async {
+  Future<void> loadLists() async {
     final db = await AppDatabase.open();
 
-    final stationRows = await db.query('stations');
-    final recipientRows = await db.query('recipients');
+    final a = await db.query('accounts', orderBy: 'name');
+    final s = await db.query('stations', orderBy: 'name');
+    final i = await db.query('items', orderBy: 'name');
+    final r = await db.query('transactions', columns: ['recipient']);
 
     if (!mounted) return;
 
     setState(() {
-      stations = stationRows
-          .map((e) => e['name'].toString())
+      accounts = a.map((e) => e['name'].toString()).toList();
+      stations = s.map((e) => e['name'].toString()).toList();
+      items = i.map((e) => e['name'].toString()).toList();
+
+      suggestions = r
+          .map((e) => e['recipient'].toString())
+          .where((e) => e.trim().isNotEmpty)
+          .toSet()
           .toList();
 
-      recipients = recipientRows
-          .map((e) => e['name'].toString())
-          .toList();
+      if (items.isEmpty) {
+        items = ['بترول', 'ديزل'];
+      }
 
       loading = false;
     });
   }
 
-  Future<void> addName(bool isStation) async {
+  Future<void> addNewName(String table, String title) async {
     final controller = TextEditingController();
 
     final value = await showDialog<String>(
       context: context,
       builder: (_) => AlertDialog(
-        title: Text(isStation ? 'إضافة محطة جديدة' : 'إضافة مستلم جديد'),
+        title: Text(title),
         content: TextField(
           controller: controller,
           autofocus: true,
@@ -869,13 +893,11 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
       ),
     );
 
-    if (value == null || value.isEmpty) {
-      controller.dispose();
-      return;
-    }
+    controller.dispose();
+
+    if (value == null || value.isEmpty) return;
 
     final db = await AppDatabase.open();
-    final table = isStation ? 'stations' : 'recipients';
 
     await db.insert(
       table,
@@ -883,28 +905,19 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
 
+    await loadLists();
+
     if (!mounted) return;
 
     setState(() {
-      if (isStation && !stations.contains(value)) {
-        stations.add(value);
-      }
-      if (!isStation && !recipients.contains(value)) {
-        recipients.add(value);
-      }
-
-      if (isStation) {
-        stationController.text = value;
-      } else {
-        recipientController.text = value;
-      }
+      if (table == 'accounts') account = value;
+      if (table == 'stations') station = value;
+      if (table == 'items') item = value;
     });
-
-    controller.dispose();
   }
 
   Future<void> chooseDate() async {
-    final date = await showDatePicker(
+    final result = await showDatePicker(
       context: context,
       initialDate: selectedDate,
       firstDate: DateTime(2000),
@@ -912,8 +925,19 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
       locale: const Locale('ar'),
     );
 
-    if (date != null) {
-      setState(() => selectedDate = date);
+    if (result != null) {
+      setState(() => selectedDate = result);
+    }
+  }
+
+  Future<void> chooseTime() async {
+    final result = await showTimePicker(
+      context: context,
+      initialTime: selectedTime,
+    );
+
+    if (result != null) {
+      setState(() => selectedTime = result);
     }
   }
 
@@ -923,13 +947,17 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
     );
 
     if (raw == null || raw <= 0) {
-      showMessage('أدخل كمية صحيحة أكبر من صفر');
+      showMessage('أدخل كمية صحيحة');
       return;
     }
 
-    if (recipientController.text.trim().isEmpty ||
-        stationController.text.trim().isEmpty) {
-      showMessage('أدخل اسم المستلم والمحطة');
+    if (account == null || account!.isEmpty) {
+      showMessage('اختر الحساب');
+      return;
+    }
+
+    if (station == null || station!.isEmpty) {
+      showMessage('اختر المحطة');
       return;
     }
 
@@ -940,9 +968,15 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
     final data = {
       'quantity': quantity,
       'date': DateFormat('yyyy-MM-dd').format(selectedDate),
+      'time':
+          '${selectedTime.hour.toString().padLeft(2, '0')}:'
+          '${selectedTime.minute.toString().padLeft(2, '0')}',
       'recipient': recipientController.text.trim(),
-      'station': stationController.text.trim(),
+      'station': station,
+      'account': account,
+      'item': item,
       'type': type,
+      'notes': notesController.text.trim(),
     };
 
     if (widget.existing == null) {
@@ -970,15 +1004,51 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
   void dispose() {
     quantityController.dispose();
     recipientController.dispose();
-    stationController.dispose();
+    notesController.dispose();
     super.dispose();
+  }
+
+  Widget nameDropdown({
+    required String label,
+    required String? value,
+    required List<String> values,
+    required ValueChanged<String?> onChanged,
+    required VoidCallback onAdd,
+    required IconData icon,
+  }) {
+    return Column(
+      children: [
+        DropdownButtonFormField<String>(
+          value: values.contains(value) ? value : null,
+          decoration: InputDecoration(
+            labelText: label,
+            prefixIcon: Icon(icon),
+          ),
+          items: values.map((v) {
+            return DropdownMenuItem(
+              value: v,
+              child: Text(v),
+            );
+          }).toList(),
+          onChanged: onChanged,
+        ),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            onPressed: onAdd,
+            icon: const Icon(Icons.add),
+            label: Text('إضافة $label'),
+          ),
+        ),
+      ],
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.existing == null ? 'عملية جديدة' : 'تعديل العملية'),
+        title: Text(widget.existing == null ? 'عملية جديدة' : 'تعديل عملية'),
       ),
       body: loading
           ? const Center(child: CircularProgressIndicator())
@@ -999,21 +1069,11 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
                     ),
                   ],
                   selected: {type},
-                  onSelectionChanged: (value) {
-                    setState(() => type = value.first);
+                  onSelectionChanged: (s) {
+                    setState(() => type = s.first);
                   },
                 ),
-                const SizedBox(height: 20),
-
-                const Text(
-                  'بيانات العملية',
-                  style: TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 12),
-
+                const SizedBox(height: 18),
                 TextField(
                   controller: quantityController,
                   keyboardType: const TextInputType.numberWithOptions(
@@ -1024,64 +1084,110 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
                     prefixIcon: Icon(Icons.local_gas_station),
                   ),
                 ),
-                const SizedBox(height: 14),
-
-                DropdownMenu<String>(
-                  controller: recipientController,
-                  expandedInsets: EdgeInsets.zero,
-                  label: const Text('اسم المستلم'),
-                  leadingIcon: const Icon(Icons.person),
-                  dropdownMenuEntries: recipients
-                      .map((name) => DropdownMenuEntry(
-                            value: name,
-                            label: name,
-                          ))
-                      .toList(),
+                const SizedBox(height: 15),
+                nameDropdown(
+                  label: 'الحساب',
+                  value: account,
+                  values: accounts,
+                  icon: Icons.account_balance_wallet,
+                  onChanged: (v) => setState(() => account = v),
+                  onAdd: () => addNewName('accounts', 'إضافة حساب'),
+                ),
+                nameDropdown(
+                  label: 'المحطة',
+                  value: station,
+                  values: stations,
+                  icon: Icons.local_gas_station,
+                  onChanged: (v) => setState(() => station = v),
+                  onAdd: () => addNewName('stations', 'إضافة محطة'),
+                ),
+                DropdownButtonFormField<String>(
+                  value: items.contains(item) ? item : items.first,
+                  decoration: const InputDecoration(
+                    labelText: 'الصنف',
+                    prefixIcon: Icon(Icons.category),
+                  ),
+                  items: items.map((v) {
+                    return DropdownMenuItem(
+                      value: v,
+                      child: Text(v),
+                    );
+                  }).toList(),
+                  onChanged: (v) {
+                    if (v != null) setState(() => item = v);
+                  },
                 ),
                 Align(
                   alignment: Alignment.centerLeft,
                   child: TextButton.icon(
-                    onPressed: () => addName(false),
+                    onPressed: () => addNewName('items', 'إضافة صنف'),
                     icon: const Icon(Icons.add),
-                    label: const Text('إضافة مستلم جديد'),
+                    label: const Text('إضافة صنف جديد'),
                   ),
                 ),
-
-                DropdownMenu<String>(
-                  controller: stationController,
-                  expandedInsets: EdgeInsets.zero,
-                  label: const Text('المحطة'),
-                  leadingIcon: const Icon(Icons.location_on),
-                  dropdownMenuEntries: stations
-                      .map((name) => DropdownMenuEntry(
-                            value: name,
-                            label: name,
-                          ))
-                      .toList(),
+                Autocomplete<String>(
+                  initialValue: TextEditingValue(
+                    text: recipientController.text,
+                  ),
+                  optionsBuilder: (value) {
+                    if (value.text.isEmpty) return suggestions;
+                    return suggestions.where(
+                      (s) => s.contains(value.text),
+                    );
+                  },
+                  onSelected: (value) {
+                    recipientController.text = value;
+                  },
+                  fieldViewBuilder: (
+                    context,
+                    controller,
+                    focusNode,
+                    onSubmit,
+                  ) {
+                    controller.text = recipientController.text;
+                    return TextField(
+                      controller: controller,
+                      focusNode: focusNode,
+                      decoration: const InputDecoration(
+                        labelText: 'اسم المستلم',
+                        prefixIcon: Icon(Icons.person),
+                      ),
+                      onChanged: (v) {
+                        recipientController.text = v;
+                      },
+                    );
+                  },
                 ),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: TextButton.icon(
-                    onPressed: () => addName(true),
-                    icon: const Icon(Icons.add),
-                    label: const Text('إضافة محطة جديدة'),
+                const SizedBox(height: 15),
+                TextField(
+                  controller: notesController,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: 'التفاصيل والملاحظات',
+                    alignLabelWithHint: true,
+                    prefixIcon: Icon(Icons.notes),
                   ),
                 ),
-
-                const SizedBox(height: 12),
+                const SizedBox(height: 15),
                 Card(
                   child: ListTile(
                     leading: const Icon(Icons.calendar_month),
-                    title: const Text('تاريخ العملية'),
+                    title: const Text('التاريخ'),
                     subtitle: Text(
                       DateFormat('yyyy-MM-dd').format(selectedDate),
                     ),
-                    trailing: const Icon(Icons.edit_calendar),
                     onTap: chooseDate,
                   ),
                 ),
-
-                const SizedBox(height: 24),
+                Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.access_time),
+                    title: const Text('الوقت'),
+                    subtitle: Text(selectedTime.format(context)),
+                    onTap: chooseTime,
+                  ),
+                ),
+                const SizedBox(height: 20),
                 FilledButton.icon(
                   onPressed: save,
                   icon: const Icon(Icons.save),
@@ -1095,6 +1201,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
     );
   }
 }
+// التقارير اليومية والأسبوعية والشهرية والسنوية
 class ReportsScreen extends StatefulWidget {
   const ReportsScreen({super.key});
 
@@ -1103,10 +1210,8 @@ class ReportsScreen extends StatefulWidget {
 }
 
 class _ReportsScreenState extends State<ReportsScreen> {
+  String period = 'يومي';
   List<Map<String, dynamic>> transactions = [];
-  String period = 'اليوم';
-  DateTime from = DateTime.now();
-  DateTime to = DateTime.now();
   bool loading = true;
 
   @override
@@ -1117,7 +1222,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
   Future<void> load() async {
     final db = await AppDatabase.open();
-    final rows = await db.query('transactions');
+    final rows = await db.query(
+      'transactions',
+      orderBy: 'date DESC, id DESC',
+    );
 
     if (!mounted) return;
     setState(() {
@@ -1126,7 +1234,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
     });
   }
 
-  DateTime parseDate(dynamic value) {
+  DateTime dateOf(dynamic value) {
     try {
       return DateTime.parse(value.toString());
     } catch (_) {
@@ -1134,114 +1242,77 @@ class _ReportsScreenState extends State<ReportsScreen> {
     }
   }
 
-  List<Map<String, dynamic>> get filtered {
+  List<Map<String, dynamic>> get grouped {
     final now = DateTime.now();
-    DateTime start;
-    DateTime end = DateTime(now.year, now.month, now.day, 23, 59, 59);
+    final result = <String, Map<String, dynamic>>{};
 
-    if (period == 'اليوم') {
-      start = DateTime(now.year, now.month, now.day);
-    } else if (period == 'الأسبوع') {
-      start = DateTime(now.year, now.month, now.day)
-          .subtract(Duration(days: now.weekday - 1));
-    } else if (period == 'الشهر') {
-      start = DateTime(now.year, now.month, 1);
-    } else {
-      start = DateTime(from.year, from.month, from.day);
-      end = DateTime(to.year, to.month, to.day, 23, 59, 59);
+    for (final t in transactions) {
+      final d = dateOf(t['date']);
+      String key;
+
+      if (period == 'يومي') {
+        if (d.year != now.year || d.month != now.month) continue;
+        key = DateFormat('yyyy-MM-dd').format(d);
+      } else if (period == 'أسبوعي') {
+        final monday = d.subtract(Duration(days: d.weekday - 1));
+        final start = DateTime(monday.year, monday.month, monday.day);
+        if (start.isAfter(now)) continue;
+        if (start.isBefore(DateTime(now.year, now.month, 1))) continue;
+        key = DateFormat('yyyy-MM-dd').format(start);
+      } else if (period == 'شهري') {
+        if (d.year != now.year) continue;
+        key = DateFormat('yyyy-MM').format(d);
+      } else {
+        key = '${d.year}';
+      }
+
+      result.putIfAbsent(key, () => {
+            'key': key,
+            'incoming': 0.0,
+            'outgoing': 0.0,
+            'rows': <Map<String, dynamic>>[],
+          });
+
+      final q = (t['quantity'] as num).toDouble();
+
+      if (q >= 0) {
+        result[key]!['incoming'] =
+            (result[key]!['incoming'] as double) + q;
+      } else {
+        result[key]!['outgoing'] =
+            (result[key]!['outgoing'] as double) + q.abs();
+      }
+
+      (result[key]!['rows'] as List).add(t);
     }
 
-    return transactions.where((t) {
-      final d = parseDate(t['date']);
-      return !d.isBefore(start) && !d.isAfter(end);
-    }).toList();
+    final list = result.values.toList()
+      ..sort((a, b) => b['key'].compareTo(a['key']));
+
+    return list;
   }
 
-  double get incoming => filtered
-      .where((t) => (t['quantity'] as num) > 0)
-      .fold(0, (s, t) => s + (t['quantity'] as num).toDouble());
-
-  double get outgoing => filtered
-      .where((t) => (t['quantity'] as num) < 0)
-      .fold(0, (s, t) => s + (t['quantity'] as num).abs().toDouble());
-
-  Future<void> chooseRange() async {
-    final result = await showDateRangePicker(
-      context: context,
-      firstDate: DateTime(2000),
-      lastDate: DateTime(2100),
-      initialDateRange: DateTimeRange(start: from, end: to),
-      locale: const Locale('ar'),
-    );
-
-    if (result != null) {
-      setState(() {
-        period = 'فترة مخصصة';
-        from = result.start;
-        to = result.end;
-      });
+  String periodTitle(String key) {
+    if (period == 'يومي') return key;
+    if (period == 'أسبوعي') {
+      final start = DateTime.parse(key);
+      final end = start.add(const Duration(days: 6));
+      return '${DateFormat('yyyy-MM-dd').format(start)} إلى '
+          '${DateFormat('yyyy-MM-dd').format(end)}';
     }
+    if (period == 'شهري') return key;
+    return 'السنة $key';
   }
 
-  Future<void> exportPdf() async {
-    if (filtered.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('لا توجد عمليات في هذه الفترة')),
-      );
-      return;
-    }
-
-    final pdf = pw.Document();
-    final font = await PdfGoogleFonts.cairoRegular();
-
-    pdf.addPage(
-      pw.MultiPage(
-        pageFormat: PdfPageFormat.a4.landscape,
-        theme: pw.ThemeData.withFont(base: font),
-        build: (context) => [
-          pw.Header(
-            level: 0,
-            child: pw.Text(
-              'تقرير حساباتي',
-              textAlign: pw.TextAlign.center,
-            ),
-          ),
-          pw.Text('الفترة: $period'),
-          pw.SizedBox(height: 12),
-          pw.Row(
-            mainAxisAlignment: pw.MainAxisAlignment.spaceAround,
-            children: [
-              pw.Text('الوارد: ${incoming.toStringAsFixed(2)} لتر'),
-              pw.Text('الصرف: ${outgoing.toStringAsFixed(2)} لتر'),
-              pw.Text(
-                'الصافي: ${(incoming - outgoing).toStringAsFixed(2)} لتر',
-              ),
-            ],
-          ),
-          pw.SizedBox(height: 20),
-          pw.Table.fromTextArray(
-            headers: [
-              'التاريخ',
-              'المستلم',
-              'المحطة',
-              'النوع',
-              'الكمية',
-            ],
-            data: filtered.map((t) => [
-              '${t['date']}',
-              '${t['recipient']}',
-              '${t['station']}',
-              '${t['type']}',
-              '${t['quantity']}',
-            ]).toList(),
-          ),
-        ],
+  void openGroup(Map<String, dynamic> group) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReportDetailsScreen(
+          title: periodTitle(group['key']),
+          rows: List<Map<String, dynamic>>.from(group['rows']),
+        ),
       ),
-    );
-
-    await Printing.sharePdf(
-      bytes: await pdf.save(),
-      filename: 'تقرير_حساباتي.pdf',
     );
   }
 
@@ -1254,137 +1325,530 @@ class _ReportsScreenState extends State<ReportsScreen> {
         title: const Text('التقارير'),
         actions: [
           IconButton(
-            onPressed: exportPdf,
-            icon: const Icon(Icons.picture_as_pdf),
-            tooltip: 'تصدير PDF',
+            onPressed: load,
+            icon: const Icon(Icons.refresh),
           ),
         ],
       ),
       body: loading
           ? const Center(child: CircularProgressIndicator())
-          : RefreshIndicator(
-              onRefresh: load,
-              child: ListView(
-                padding: const EdgeInsets.all(16),
-                children: [
-                  const Text(
-                    'اختر فترة التقرير',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
+          : ListView(
+              padding: const EdgeInsets.all(16),
+              children: [
+                const Text(
+                  'اختر نوع التقرير',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  children: ['يومي', 'أسبوعي', 'شهري', 'سنوي']
+                      .map((v) => ChoiceChip(
+                            label: Text(v),
+                            selected: period == v,
+                            onSelected: (_) {
+                              setState(() => period = v);
+                            },
+                          ))
+                      .toList(),
+                ),
+                const SizedBox(height: 18),
+                if (grouped.isEmpty)
+                  const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(30),
+                      child: Text('لا توجد تقارير لهذه الفترة'),
                     ),
                   ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      'اليوم',
-                      'الأسبوع',
-                      'الشهر',
-                    ].map((value) {
-                      return ChoiceChip(
-                        label: Text(value),
-                        selected: period == value,
-                        onSelected: (_) {
-                          setState(() => period = value);
-                        },
-                      );
-                    }).toList(),
-                  ),
-                  const SizedBox(height: 10),
-                  OutlinedButton.icon(
-                    onPressed: chooseRange,
-                    icon: const Icon(Icons.date_range),
-                    label: Text(
-                      period == 'فترة مخصصة'
-                          ? '${DateFormat('yyyy-MM-dd').format(from)} إلى ${DateFormat('yyyy-MM-dd').format(to)}'
-                          : 'اختيار فترة من تاريخ إلى تاريخ',
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-                  reportCard(
-                    'إجمالي الوارد',
-                    fmt.format(incoming),
-                    Colors.green,
-                    Icons.south_west,
-                  ),
-                  reportCard(
-                    'إجمالي الصرف',
-                    fmt.format(outgoing),
-                    Colors.red,
-                    Icons.north_east,
-                  ),
-                  reportCard(
-                    'صافي الفترة',
-                    fmt.format(incoming - outgoing),
-                    Colors.teal,
-                    Icons.account_balance,
-                  ),
-                  const SizedBox(height: 20),
-                  const Text(
-                    'تفاصيل العمليات',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  if (filtered.isEmpty)
-                    const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(25),
-                        child: Text('لا توجد عمليات في هذه الفترة'),
-                      ),
-                    ),
-                  ...filtered.map((t) {
-                    final q = (t['quantity'] as num).toDouble();
+                ...grouped.map((g) {
+                  final incoming = g['incoming'] as double;
+                  final outgoing = g['outgoing'] as double;
 
-                    return Card(
-                      child: ListTile(
-                        title: Text('${t['recipient']}'),
-                        subtitle: Text(
-                          '${t['station']} • ${t['date']}',
-                        ),
-                        trailing: Text(
-                          '${fmt.format(q)} لتر',
-                          style: TextStyle(
-                            color: q < 0 ? Colors.red : Colors.green,
-                            fontWeight: FontWeight.bold,
-                          ),
+                  return Card(
+                    margin: const EdgeInsets.only(bottom: 12),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(12),
+                      onTap: () => openGroup(g),
+                      child: Padding(
+                        padding: const EdgeInsets.all(15),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    periodTitle(g['key']),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 16,
+                                    ),
+                                  ),
+                                ),
+                                const Icon(Icons.chevron_left),
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    'الوارد: ${fmt.format(incoming)} لتر',
+                                    style: const TextStyle(
+                                      color: Colors.green,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  child: Text(
+                                    'الصرف: ${fmt.format(outgoing)} لتر',
+                                    style: const TextStyle(
+                                      color: Colors.red,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              'الصافي: ${fmt.format(incoming - outgoing)} لتر',
+                            ),
+                          ],
                         ),
                       ),
-                    );
-                  }),
-                ],
-              ),
+                    ),
+                  );
+                }),
+              ],
             ),
     );
   }
 }
 
-Widget reportCard(
-  String title,
-  String value,
-  Color color,
-  IconData icon,
-) {
-  return Card(
-    margin: const EdgeInsets.only(bottom: 10),
-    child: ListTile(
-      leading: CircleAvatar(
-        backgroundColor: color.withOpacity(0.12),
-        child: Icon(icon, color: color),
+class ReportDetailsScreen extends StatelessWidget {
+  final String title;
+  final List<Map<String, dynamic>> rows;
+
+  const ReportDetailsScreen({
+    super.key,
+    required this.title,
+    required this.rows,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(title),
+        actions: [
+          IconButton(
+            tooltip: 'مشاركة التقرير',
+            icon: const Icon(Icons.share),
+            onPressed: () async {
+              await shareAccount(context, title, rows);
+            },
+          ),
+        ],
       ),
-      title: Text(title),
-      trailing: Text(
-        '$value لتر',
-        style: TextStyle(
-          color: color,
-          fontWeight: FontWeight.bold,
-          fontSize: 17,
+      body: ListView(
+        padding: const EdgeInsets.all(12),
+        children: rows.map((t) {
+          final q = (t['quantity'] as num).toDouble();
+
+          return Card(
+            child: ListTile(
+              title: Text('${t['recipient']}'),
+              subtitle: Text(
+                '${t['date']} • ${t['time'] ?? ''}\n'
+                '${t['account'] ?? ''} • ${t['item'] ?? ''}\n'
+                '${t['notes'] ?? ''}',
+              ),
+              isThreeLine: true,
+              trailing: Text(
+                '${NumberFormat('#,##0.##').format(q)} لتر',
+                style: TextStyle(
+                  color: q < 0 ? Colors.red : Colors.green,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+}
+
+// الإعدادات وكشف حساب المستلم خلال فترة
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  final nameController = TextEditingController();
+  List<String> recipients = [];
+  String? selectedRecipient;
+  DateTime from = DateTime.now().subtract(const Duration(days: 30));
+  DateTime to = DateTime.now();
+
+  @override
+  void initState() {
+    super.initState();
+    loadRecipients();
+  }
+
+  Future<void> loadRecipients() async {
+    final db = await AppDatabase.open();
+    final rows = await db.query('transactions', columns: ['recipient']);
+
+    if (!mounted) return;
+
+    setState(() {
+      recipients = rows
+          .map((e) => e['recipient'].toString())
+          .where((e) => e.trim().isNotEmpty)
+          .toSet()
+          .toList()
+        ..sort();
+    });
+  }
+
+  Future<void> chooseRange() async {
+    final result = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(2000),
+      lastDate: DateTime(2100),
+      initialDateRange: DateTimeRange(start: from, end: to),
+      locale: const Locale('ar'),
+    );
+
+    if (result != null) {
+      setState(() {
+        from = result.start;
+        to = result.end;
+      });
+    }
+  }
+
+  Future<void> showStatement() async {
+    if (selectedRecipient == null) return;
+
+    final db = await AppDatabase.open();
+    final all = await db.query(
+      'transactions',
+      where: 'recipient = ?',
+      whereArgs: [selectedRecipient],
+      orderBy: 'date DESC',
+    );
+
+    final rows = all.where((t) {
+      try {
+        final d = DateTime.parse('${t['date']}');
+        final start = DateTime(from.year, from.month, from.day);
+        final end = DateTime(to.year, to.month, to.day, 23, 59, 59);
+        return !d.isBefore(start) && !d.isAfter(end);
+      } catch (_) {
+        return false;
+      }
+    }).toList();
+
+    if (!mounted) return;
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReportDetailsScreen(
+          title: 'كشف ${selectedRecipient!}',
+          rows: rows,
         ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    nameController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('الإعدادات')),
+      body: ListView(
+        padding: const EdgeInsets.all(16),
+        children: [
+          const Text(
+            'كشف حساب المستلم',
+            style: TextStyle(
+              fontSize: 19,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 15),
+          DropdownButtonFormField<String>(
+            value: selectedRecipient,
+            decoration: const InputDecoration(
+              labelText: 'اختر اسم المستلم',
+              prefixIcon: Icon(Icons.person_search),
+            ),
+            items: recipients.map((r) {
+              return DropdownMenuItem(
+                value: r,
+                child: Text(r),
+              );
+            }).toList(),
+            onChanged: (v) {
+              setState(() => selectedRecipient = v);
+            },
+          ),
+          const SizedBox(height: 15),
+          OutlinedButton.icon(
+            onPressed: chooseRange,
+            icon: const Icon(Icons.date_range),
+            label: Text(
+              '${DateFormat('yyyy-MM-dd').format(from)} إلى '
+              '${DateFormat('yyyy-MM-dd').format(to)}',
+            ),
+          ),
+          const SizedBox(height: 15),
+          FilledButton.icon(
+            onPressed: showStatement,
+            icon: const Icon(Icons.search),
+            label: const Text('عرض كشف الحساب'),
+          ),
+          const Divider(height: 35),
+          const Text(
+            'إدارة الأصناف',
+            style: TextStyle(
+              fontSize: 19,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.tonalIcon(
+            onPressed: () async {
+              final controller = TextEditingController();
+
+              final value = await showDialog<String>(
+                context: context,
+                builder: (_) => AlertDialog(
+                  title: const Text('إضافة صنف جديد'),
+                  content: TextField(
+                    controller: controller,
+                    decoration: const InputDecoration(
+                      labelText: 'اسم الصنف',
+                    ),
+                  ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(context),
+                      child: const Text('إلغاء'),
+                    ),
+                    FilledButton(
+                      onPressed: () => Navigator.pop(
+                        context,
+                        controller.text.trim(),
+                      ),
+                      child: const Text('حفظ'),
+                    ),
+                  ],
+                ),
+              );
+
+              controller.dispose();
+
+              if (value == null || value.isEmpty) return;
+
+              final db = await AppDatabase.open();
+              await db.insert(
+                'items',
+                {'name': value},
+                conflictAlgorithm: ConflictAlgorithm.ignore,
+              );
+
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('تمت إضافة الصنف')),
+                );
+              }
+            },
+            icon: const Icon(Icons.add),
+            label: const Text('إضافة صنف'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// مشاركة حساب محدد PDF أو Excel
+Future<void> shareAccount(
+  BuildContext context,
+  String accountName,
+  List<Map<String, dynamic>> rows,
+) async {
+  if (rows.isEmpty) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('لا توجد عمليات للمشاركة')),
+    );
+    return;
+  }
+
+  final format = await showModalBottomSheet<String>(
+    context: context,
+    builder: (context) => SafeArea(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ListTile(
+            leading: const Icon(Icons.picture_as_pdf),
+            title: const Text('مشاركة PDF'),
+            onTap: () => Navigator.pop(context, 'pdf'),
+          ),
+          ListTile(
+            leading: const Icon(Icons.table_chart),
+            title: const Text('مشاركة Excel'),
+            onTap: () => Navigator.pop(context, 'excel'),
+          ),
+        ],
       ),
     ),
   );
+
+  if (format == null) return;
+
+  final safeName = accountName.replaceAll(
+    RegExp(r'[\\/:*?"<>|]'),
+    '_',
+  );
+
+  if (format == 'excel') {
+    final excel = Excel.createExcel();
+    final sheet = excel['$safeName'];
+
+    sheet.appendRow([
+      TextCellValue('التاريخ'),
+      TextCellValue('الوقت'),
+      TextCellValue('الحساب'),
+      TextCellValue('المستلم'),
+      TextCellValue('المحطة'),
+      TextCellValue('الصنف'),
+      TextCellValue('النوع'),
+      TextCellValue('التفاصيل والملاحظات'),
+      TextCellValue('الكمية'),
+    ]);
+
+    for (final t in rows) {
+      sheet.appendRow([
+        TextCellValue('${t['date'] ?? ''}'),
+        TextCellValue('${t['time'] ?? ''}'),
+        TextCellValue('${t['account'] ?? ''}'),
+        TextCellValue('${t['recipient'] ?? ''}'),
+        TextCellValue('${t['station'] ?? ''}'),
+        TextCellValue('${t['item'] ?? ''}'),
+        TextCellValue('${t['type'] ?? ''}'),
+        TextCellValue('${t['notes'] ?? ''}'),
+        DoubleCellValue(
+          (t['quantity'] as num).toDouble(),
+        ),
+      ]);
+    }
+
+    final bytes = excel.save();
+    if (bytes == null) return;
+
+    final dir = await getTemporaryDirectory();
+    final file = File('${dir.path}/كشف_$safeName.xlsx');
+    await file.writeAsBytes(bytes);
+
+    await Share.shareXFiles(
+      [XFile(file.path)],
+      text: 'كشف حساب $accountName',
+    );
+  } else {
+    final pdf = pw.Document();
+    final font = await PdfGoogleFonts.cairoRegular();
+
+    final incoming = rows
+        .where((t) => (t['quantity'] as num) > 0)
+        .fold<double>(
+          0,
+          (s, t) => s + (t['quantity'] as num).toDouble(),
+        );
+
+    final outgoing = rows
+        .where((t) => (t['quantity'] as num) < 0)
+        .fold<double>(
+          0,
+          (s, t) => s + (t['quantity'] as num).abs().toDouble(),
+        );
+
+    pdf.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4.landscape,
+        theme: pw.ThemeData.withFont(base: font),
+        build: (context) => [
+          pw.Directionality(
+            textDirection: pw.TextDirection.rtl,
+            child: pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.stretch,
+              children: [
+                pw.Text(
+                  'كشف حساب $accountName',
+                  textAlign: pw.TextAlign.center,
+                  style: pw.TextStyle(
+                    fontSize: 20,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+                pw.SizedBox(height: 15),
+                pw.Text('إجمالي الوارد: ${incoming.toStringAsFixed(2)} لتر'),
+                pw.Text('إجمالي الصرف: ${outgoing.toStringAsFixed(2)} لتر'),
+                pw.Text(
+                  'الصافي: ${(incoming - outgoing).toStringAsFixed(2)} لتر',
+                ),
+                pw.SizedBox(height: 15),
+                pw.Table.fromTextArray(
+                  headers: [
+                    'التاريخ',
+                    'الوقت',
+                    'المستلم',
+                    'المحطة',
+                    'الصنف',
+                    'النوع',
+                    'الكمية',
+                    'الملاحظات',
+                  ],
+                  data: rows.map((t) => [
+                    '${t['date'] ?? ''}',
+                    '${t['time'] ?? ''}',
+                    '${t['recipient'] ?? ''}',
+                    '${t['station'] ?? ''}',
+                    '${t['item'] ?? ''}',
+                    '${t['type'] ?? ''}',
+                    '${t['quantity'] ?? ''}',
+                    '${t['notes'] ?? ''}',
+                  ]).toList(),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+
+    await Printing.sharePdf(
+      bytes: await pdf.save(),
+      filename: 'كشف_$safeName.pdf',
+    );
+  }
 }
