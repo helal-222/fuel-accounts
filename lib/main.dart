@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:sqflite/sqflite.dart';
-import 'package:path/path.dart';
+import 'package:path/path.dart' as p;
 import 'package:intl/intl.dart';
 
 void main() {
@@ -52,7 +52,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _loadData() async {
     final dbPath = await getDatabasesPath();
     final db = await openDatabase(
-      join(dbPath, 'accounts.db'),
+      p.join(dbPath, 'accounts.db'),
       version: 1,
       onCreate: (db, version) async {
         await db.execute(
@@ -154,7 +154,7 @@ class _AddTransactionScreenState extends State<AddTransactionScreen> {
     final qty = _type == 'صرف' ? -raw.abs() : raw.abs();
 
     final dbPath = await getDatabasesPath();
-    final db = await openDatabase(join(dbPath, 'accounts.db'));
+    final db = await openDatabase(p.join(dbPath, 'accounts.db'));
     await db.insert('transactions', {
       'quantity': qty,
       'date': _date,
