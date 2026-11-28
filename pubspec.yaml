@@ -14,6 +14,11 @@ dependencies:
   sqflite: ^2.3.0
   path: ^1.8.3
   intl: ^0.18.1
+  excel: ^4.0.2
+  pdf: ^3.10.4
+  printing: ^5.11.0
+  share_plus: ^7.2.1
+  path_provider: ^2.1.1
 
 flutter:
   uses-material-design: true
