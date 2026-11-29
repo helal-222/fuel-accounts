@@ -3,6 +3,13 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
 import 'package:intl/intl.dart';
+import 'dart:io';
+import 'package:excel/excel.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:pdf/pdf.dart';
+import 'package:printing/printing.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:path_provider/path_provider.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -28,13 +35,16 @@ class HilalApp extends StatelessWidget {
           colorSchemeSeed: const Color(0xFF087F72),
           scaffoldBackgroundColor: const Color(0xFFF4F7F8),
           appBarTheme: const AppBarTheme(centerTitle: true),
+          visualDensity: VisualDensity.compact,
           inputDecorationTheme: const InputDecorationTheme(
             border: OutlineInputBorder(),
+            isDense: true,
+            contentPadding: EdgeInsets.symmetric(horizontal: 11, vertical: 10),
             filled: true,
             fillColor: Colors.white,
           ),
         ),
-        home: const HilalHome(),
+        home: const AppLockGate(),
       );
 }
 
@@ -92,9 +102,9 @@ class HilalDatabase {
       name TEXT UNIQUE, deleted INTEGER NOT NULL DEFAULT 0)''');
     await db.execute('''CREATE TABLE IF NOT EXISTS recipients(
       id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)''');
+    await db.execute('''CREATE TABLE IF NOT EXISTS app_settings(
+      key TEXT PRIMARY KEY, value TEXT)''');
     await db.insert('items', {'name': 'بترول', 'sort_order': 0},
-        conflictAlgorithm: ConflictAlgorithm.ignore);
-    await db.insert('items', {'name': 'ديزل', 'sort_order': 1},
         conflictAlgorithm: ConflictAlgorithm.ignore);
   }
 
@@ -132,6 +142,146 @@ Future<bool> ask(BuildContext context, String message) async =>
       ),
     ) ??
     false;
+
+
+Future<List<Map<String, Object?>>> _accountRows(String account) async {
+  final db = await HilalDatabase.instance.db;
+  return db.query('transactions',
+      where: 'account=? AND COALESCE(deleted,0)=0',
+      whereArgs: [account], orderBy: 'date,time,id');
+}
+
+Future<void> exportAccountExcel(String account) async {
+  final rows = await _accountRows(account);
+  final excel = Excel.createExcel();
+  final sheet = excel['كشف الحساب'];
+  sheet.appendRow([
+    TextCellValue('التاريخ'), TextCellValue('الوقت'),
+    TextCellValue('النوع'), TextCellValue('الصنف'),
+    TextCellValue('المستلم'), TextCellValue('المحطة'),
+    TextCellValue('الكمية'), TextCellValue('الملاحظات')
+  ]);
+  double incoming = 0, outgoing = 0;
+  for (final r in rows) {
+    final amount = signedAmount(r);
+    if (amount >= 0) { incoming += amount; } else { outgoing += -amount; }
+    sheet.appendRow([
+      TextCellValue('${r['date'] ?? ''}'),
+      TextCellValue('${r['time'] ?? ''}'),
+      TextCellValue('${r['type'] ?? ''}'),
+      TextCellValue('${r['item'] ?? ''}'),
+      TextCellValue('${r['recipient'] ?? ''}'),
+      TextCellValue('${r['station'] ?? ''}'),
+      DoubleCellValue((r['quantity'] as num? ?? 0).toDouble().abs()),
+      TextCellValue('${r['notes'] ?? ''}')
+    ]);
+  }
+  sheet.appendRow([]);
+  sheet.appendRow([
+    TextCellValue('إجمالي الوارد'), TextCellValue(incoming.toStringAsFixed(1))
+  ]);
+  sheet.appendRow([
+    TextCellValue('إجمالي الصرف'), TextCellValue(outgoing.toStringAsFixed(1))
+  ]);
+  sheet.appendRow([
+    TextCellValue('الرصيد'), TextCellValue((incoming-outgoing).toStringAsFixed(1))
+  ]);
+  final bytes = excel.encode();
+  if (bytes == null) throw Exception('تعذر إنشاء ملف Excel');
+  final dir = await getTemporaryDirectory();
+  final file = File('${dir.path}/كشف_${account}_${DateTime.now().millisecondsSinceEpoch}.xlsx');
+  await file.writeAsBytes(bytes, flush: true);
+  await Share.shareXFiles([XFile(file.path)], text: 'كشف حساب $account');
+}
+
+Future<void> exportAccountPdf(String account) async {
+  final rows = await _accountRows(account);
+  double incoming = 0, outgoing = 0;
+  final tableRows = <List<String>>[
+    ['التاريخ', 'النوع', 'المستلم', 'الصنف', 'الكمية']
+  ];
+  for (final r in rows) {
+    final amount = signedAmount(r);
+    if (amount >= 0) { incoming += amount; } else { outgoing += -amount; }
+    tableRows.add([
+      '${r['date'] ?? ''}', '${r['type'] ?? ''}',
+      '${r['recipient'] ?? ''}', '${r['item'] ?? ''}',
+      nfmt((r['quantity'] as num? ?? 0).abs())
+    ]);
+  }
+  final doc = pw.Document();
+  doc.addPage(pw.MultiPage(
+    pageFormat: PdfPageFormat.a4,
+    build: (_) => [
+      pw.Header(level: 0, child: pw.Text('كشف حساب: $account')),
+      pw.Text('تاريخ التقرير: ${DateFormat('yyyy-MM-dd').format(DateTime.now())}'),
+      pw.SizedBox(height: 12),
+      pw.Table.fromTextArray(data: tableRows),
+      pw.SizedBox(height: 16),
+      pw.Text('إجمالي الوارد: ${nfmt(incoming)}'),
+      pw.Text('إجمالي الصرف: ${nfmt(outgoing)}'),
+      pw.Text('الرصيد: ${nfmt(incoming-outgoing)}'),
+    ],
+  ));
+  final bytes = await doc.save();
+  final dir = await getTemporaryDirectory();
+  final file = File('${dir.path}/كشف_${account}_${DateTime.now().millisecondsSinceEpoch}.pdf');
+  await file.writeAsBytes(bytes, flush: true);
+  await Share.shareXFiles([XFile(file.path)], text: 'كشف حساب $account');
+}
+
+
+class AppLockGate extends StatefulWidget {
+  const AppLockGate({super.key});
+  @override
+  State<AppLockGate> createState() => _AppLockGateState();
+}
+class _AppLockGateState extends State<AppLockGate> {
+  final pin = TextEditingController();
+  bool ready = false;
+  bool hasPin = false;
+  String? error;
+  @override
+  void initState() { super.initState(); _load(); }
+  Future<void> _load() async {
+    final db = await HilalDatabase.instance.db;
+    final rows = await db.query('app_settings', where: 'key=?', whereArgs: ['app_pin']);
+    if (mounted) setState(() { hasPin = rows.isNotEmpty && (rows.first['value']?.toString().isNotEmpty ?? false); ready = true; });
+  }
+  Future<void> _enter() async {
+    final db = await HilalDatabase.instance.db;
+    final rows = await db.query('app_settings', where: 'key=?', whereArgs: ['app_pin']);
+    final saved = rows.isEmpty ? '' : '${rows.first['value'] ?? ''}';
+    if (pin.text == saved) {
+      if (mounted) setState(() => error = null);
+      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const HilalHome()));
+    } else {
+      setState(() => error = 'الرمز غير صحيح');
+    }
+  }
+  @override
+  void dispose() { pin.dispose(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) {
+    if (!ready) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (!hasPin) return const HilalHome();
+    return Scaffold(
+      body: Center(child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          const Icon(Icons.lock, size: 54),
+          const SizedBox(height: 12),
+          const Text('أدخل رمز قفل هلال', style: TextStyle(fontSize: 20)),
+          const SizedBox(height: 12),
+          TextField(controller: pin, obscureText: true, keyboardType: TextInputType.number,
+            decoration: InputDecoration(labelText: 'الرمز السري', errorText: error)),
+          const SizedBox(height: 12),
+          FilledButton(onPressed: _enter, child: const Text('فتح التطبيق'))
+        ]),
+      )),
+    );
+  }
+}
 
 class HilalHome extends StatefulWidget {
   const HilalHome({super.key});
@@ -254,7 +404,7 @@ class _DashboardState extends State<Dashboard> {
           ? const Center(child: CircularProgressIndicator())
           : RefreshIndicator(
               onRefresh: load,
-              child: ListView(padding: const EdgeInsets.all(16), children: [
+              child: ListView(padding: const EdgeInsets.all(10), children: [
                 Card(
                   color: Theme.of(context).colorScheme.primaryContainer,
                   child: Padding(
@@ -557,6 +707,22 @@ class _AccountDetailsState extends State<AccountDetails> {
             await load();
           },
         ),
+        Wrap(spacing: 8, runSpacing: 6, children: [
+          OutlinedButton.icon(
+            onPressed: () async {
+              try { await exportAccountPdf(widget.account['name'].toString()); }
+              catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذر تصدير PDF: $e'))); }
+            },
+            icon: const Icon(Icons.picture_as_pdf), label: const Text('PDF'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () async {
+              try { await exportAccountExcel(widget.account['name'].toString()); }
+              catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('تعذر تصدير Excel: $e'))); }
+            },
+            icon: const Icon(Icons.table_chart), label: const Text('Excel'),
+          ),
+        ]),
         const Divider(),
         const Text('العمليات',
             style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
@@ -686,24 +852,38 @@ class _TransactionEditorState extends State<TransactionEditor> {
         body: Form(
           key: formKey,
           child: ListView(padding: const EdgeInsets.all(16), children: [
-            DropdownButtonFormField<String>(
-              value: type,
-              decoration: const InputDecoration(labelText: 'نوع العملية'),
-              items: const [
-                DropdownMenuItem(value: 'وارد', child: Text('وارد')),
-                DropdownMenuItem(value: 'صرف', child: Text('صرف')),
+            Row(
+              children: [
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(child: Text('وارد')),
+                    selected: type == 'وارد',
+                    onSelected: (_) => setState(() => type = 'وارد'),
+                    showCheckmark: false,
+                    labelPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    label: const Center(child: Text('صرف')),
+                    selected: type == 'صرف',
+                    onSelected: (_) => setState(() => type = 'صرف'),
+                    showCheckmark: false,
+                    labelPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 0),
+                  ),
+                ),
               ],
-              onChanged: (v) => setState(() => type = v ?? 'وارد'),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             dropdown('الحساب', account, accounts,
                 (v) => setState(() => account = v), required: true),
-            const SizedBox(height: 12),
+            const SizedBox(height: 7),
             dropdown('الصنف', item, items, (v) => setState(() => item = v)),
-            const SizedBox(height: 12),
+            const SizedBox(height: 7),
             dropdown('المحطة', station, stations,
                 (v) => setState(() => station = v)),
-            const SizedBox(height: 12),
+            const SizedBox(height: 7),
             TextFormField(
               controller: quantity,
               keyboardType: const TextInputType.numberWithOptions(decimal: true),
@@ -718,11 +898,11 @@ class _TransactionEditorState extends State<TransactionEditor> {
                 return null;
               },
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 7),
             TextFormField(
                 controller: recipient,
                 decoration: const InputDecoration(labelText: 'المستلم / الجهة')),
-            const SizedBox(height: 12),
+            const SizedBox(height: 7),
             ListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('التاريخ'),
@@ -741,7 +921,7 @@ class _TransactionEditorState extends State<TransactionEditor> {
                 controller: notes,
                 maxLines: 3,
                 decoration: const InputDecoration(labelText: 'ملاحظات')),
-            const SizedBox(height: 20),
+            const SizedBox(height: 12),
             FilledButton(
                 onPressed: saving ? null : save,
                 child: const Text('حفظ العملية')),
@@ -868,24 +1048,62 @@ class _TrashPageState extends State<TrashPage> {
       );
 }
 
-class SettingsPage extends StatelessWidget {
+class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
   @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+class _SettingsPageState extends State<SettingsPage> {
+  Future<void> setPin() async {
+    final c = TextEditingController();
+    final value = await showDialog<String>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: const Text('تعيين رمز قفل التطبيق'),
+        content: TextField(
+          controller: c, autofocus: true, obscureText: true,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(labelText: 'أدخل رمزاً من 4 أرقام أو أكثر'),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(context, c.text.trim()), child: const Text('حفظ')),
+        ],
+      ),
+    );
+    c.dispose();
+    if (value == null) return;
+    if (value.length < 4) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('الرمز يجب أن يكون 4 خانات على الأقل')));
+      return;
+    }
+    final db = await HilalDatabase.instance.db;
+    await db.insert('app_settings', {'key': 'app_pin', 'value': value},
+      conflictAlgorithm: ConflictAlgorithm.replace);
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم حفظ رمز القفل')));
+  }
+  Future<void> removePin() async {
+    final db = await HilalDatabase.instance.db;
+    await db.delete('app_settings', where: 'key=?', whereArgs: ['app_pin']);
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('تم إلغاء رمز القفل')));
+  }
+  @override
   Widget build(BuildContext context) => Scaffold(
-        appBar: AppBar(title: const Text('الإعدادات')),
-        body:  ListView(children: [
-          ListTile(
-              leading: Icon(Icons.info_outline),
-              title: Text('هلال'),
-              subtitle: Text('إدارة الحسابات والعمليات')),
-          ListTile(
-              leading: Icon(Icons.security),
-              title: Text('حماية البيانات'),
-              subtitle: Text('احتفظ بنسخة احتياطية دورية من بياناتك')),
-          ListTile(
-              leading: Icon(Icons.backup_outlined),
-              title: Text('النسخ الاحتياطي إلى Google Drive'),
-              subtitle: Text('ميزة الربط والاستعادة ستضاف في مرحلة لاحقة')),
-        ]),
-      );
+    appBar: AppBar(title: const Text('الإعدادات')),
+    body: ListView(children: [
+      const ListTile(leading: Icon(Icons.info_outline), title: Text('هلال'),
+        subtitle: Text('إدارة حسابات اللواء والسرايا والعمليات')),
+      const Divider(height: 1),
+      ListTile(leading: const Icon(Icons.lock_outline), title: const Text('تعيين أو تغيير رمز القفل'),
+        onTap: setPin),
+      ListTile(leading: const Icon(Icons.lock_open), title: const Text('إلغاء رمز القفل'),
+        onTap: removePin),
+      const ListTile(leading: Icon(Icons.picture_as_pdf), title: Text('تصدير PDF'),
+        subtitle: Text('من صفحة تفاصيل الحساب')),
+      const ListTile(leading: Icon(Icons.table_chart), title: Text('تصدير Excel'),
+        subtitle: Text('من صفحة تفاصيل الحساب')),
+      const ListTile(leading: Icon(Icons.palette_outlined), title: Text('المظهر'),
+        subtitle: Text('التحكم التفصيلي بالألوان والخطوط سيضاف لاحقاً')),
+    ]),
+  );
 }
