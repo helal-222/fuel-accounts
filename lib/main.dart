@@ -184,6 +184,8 @@ class Dashboard extends StatefulWidget {
 
 class _DashboardState extends State<Dashboard> {
   List<Map<String, Object?>> rows = [];
+  Set<String> mainAccountNames = {};
+  Set<String> branchAccountNames = {};
   bool loading = true;
   @override
   void initState() {
@@ -195,7 +197,22 @@ class _DashboardState extends State<Dashboard> {
     final db = await HilalDatabase.instance.db;
     final data = await db.query('transactions',
         where: 'COALESCE(deleted,0)=0', orderBy: 'id DESC');
-    if (mounted) setState(() { rows = data; loading = false; });
+    final mainAccounts = await db.query('accounts',
+        columns: ['name', 'id'],
+        where: 'COALESCE(deleted,0)=0 AND parent_id IS NULL');
+    final branchAccounts = await db.query('accounts',
+        columns: ['name'],
+        where: 'COALESCE(deleted,0)=0 AND parent_id IS NOT NULL');
+    if (mounted) {
+      setState(() {
+        rows = data;
+        mainAccountNames =
+            mainAccounts.map((e) => e['name'].toString()).toSet();
+        branchAccountNames =
+            branchAccounts.map((e) => e['name'].toString()).toSet();
+        loading = false;
+      });
+    }
   }
 
   Future<void> addTransaction() async {
@@ -207,10 +224,25 @@ class _DashboardState extends State<Dashboard> {
 
   @override
   Widget build(BuildContext context) {
-    final incoming = rows.fold<double>(
+    // الصفحة الرئيسية تعرض حسابات المستوى الرئيسي فقط.
+    // وارد الفروع يعتبر تحويلاً من رصيد اللواء، ولا يضاف إلى وارد اللواء.
+    final mainRows = rows
+        .where((r) => mainAccountNames.contains(r['account']?.toString()))
+        .toList();
+    final branchTransfers = rows.where((r) =>
+        branchAccountNames.contains(r['account']?.toString()) &&
+        signedAmount(r) > 0 &&
+        r['type']?.toString() == 'وارد').toList();
+
+    final incoming = mainRows.fold<double>(
         0, (s, r) => s + (signedAmount(r) > 0 ? signedAmount(r) : 0));
-    final outgoing = rows.fold<double>(
+    final directOutgoing = mainRows.fold<double>(
         0, (s, r) => s + (signedAmount(r) < 0 ? -signedAmount(r) : 0));
+    final transfersToBranches =
+        branchTransfers.fold<double>(0, (s, r) => s + signedAmount(r));
+    final outgoing = directOutgoing + transfersToBranches;
+    final balance = incoming - outgoing;
+
     return Scaffold(
       appBar: AppBar(title: const Text('هلال')),
       floatingActionButton: FloatingActionButton.extended(
@@ -228,18 +260,19 @@ class _DashboardState extends State<Dashboard> {
                   child: Padding(
                     padding: const EdgeInsets.all(22),
                     child: Column(children: [
-                      const Text('الرصيد الإجمالي'),
+                      const Text('رصيد الحساب الرئيسي المتبقي'),
                       const SizedBox(height: 8),
-                      Text('${nfmt(incoming - outgoing)} لتر',
+                      Text('${nfmt(balance)} لتر',
                           style: const TextStyle(
                               fontSize: 30, fontWeight: FontWeight.bold)),
                     ]),
                   ),
                 ),
                 Row(children: [
-                  Expanded(child: _metric('الوارد', incoming, Colors.green)),
-                  Expanded(child: _metric('الصرف', outgoing, Colors.red)),
+                  Expanded(child: _metric('وارد اللواء', incoming, Colors.green)),
+                  Expanded(child: _metric('المحوّل للسرايا', transfersToBranches, Colors.orange)),
                 ]),
+                _metric('صرف مباشر من اللواء', directOutgoing, Colors.red),
                 const SizedBox(height: 14),
                 const Text('آخر العمليات',
                     style:
@@ -287,18 +320,16 @@ class _DashboardState extends State<Dashboard> {
   }
 }
 
-Widget _metric(String title, double value, Color color) => Expanded(
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(children: [
-            Text(title),
-            const SizedBox(height: 6),
-            Text('${nfmt(value)} لتر',
-                style: TextStyle(
-                    color: color, fontSize: 19, fontWeight: FontWeight.bold)),
-          ]),
-        ),
+Widget _metric(String title, double value, Color color) => Card(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(children: [
+          Text(title),
+          const SizedBox(height: 6),
+          Text('${nfmt(value)} لتر',
+              style: TextStyle(
+                  color: color, fontSize: 19, fontWeight: FontWeight.bold)),
+        ]),
       ),
     );
 
@@ -431,6 +462,7 @@ class AccountDetails extends StatefulWidget {
 
 class _AccountDetailsState extends State<AccountDetails> {
   List<Map<String, Object?>> children = [], transactions = [];
+  double transfersToChildren = 0;
   @override
   void initState() { super.initState(); load(); }
   Future<void> load() async {
@@ -442,12 +474,28 @@ class _AccountDetailsState extends State<AccountDetails> {
     final t = await db.query('transactions',
         where: 'account=? AND COALESCE(deleted,0)=0',
         whereArgs: [name], orderBy: 'id DESC');
-    if (mounted) setState(() { children = c; transactions = t; });
+    final childNames = c.map((e) => e['name'].toString()).toList();
+    double transfers = 0;
+    if (childNames.isNotEmpty) {
+      final childRows = await db.query('transactions',
+          where: 'COALESCE(deleted,0)=0 AND account IN (${List.filled(childNames.length, '?').join(',')}) AND type=?',
+          whereArgs: [...childNames, 'وارد']);
+      transfers = childRows.fold<double>(
+          0, (sum, row) => sum + signedAmount(row).abs());
+    }
+    if (mounted) setState(() {
+      children = c;
+      transactions = t;
+      transfersToChildren = transfers;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final balance = transactions.fold<double>(0, (s, r) => s + signedAmount(r));
+    final directBalance =
+        transactions.fold<double>(0, (s, r) => s + signedAmount(r));
+    final isMainAccount = widget.account['parent_id'] == null;
+    final balance = directBalance - (isMainAccount ? transfersToChildren : 0);
     return Scaffold(
       appBar: AppBar(title: Text(widget.account['name'].toString())),
       floatingActionButton: FloatingActionButton.extended(
@@ -461,10 +509,17 @@ class _AccountDetailsState extends State<AccountDetails> {
         label: const Text('عملية جديدة'),
       ),
       body: ListView(padding: const EdgeInsets.all(12), children: [
-        Card(child: ListTile(
-            title: const Text('الرصيد'),
+        Card(child: Column(children: [
+          ListTile(
+            title: const Text('الرصيد المتبقي'),
             subtitle: Text('${nfmt(balance)} لتر',
-                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold)))),
+                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold))),
+          if (isMainAccount)
+            ListTile(
+              title: const Text('المحوّل إلى الحسابات الفرعية'),
+              trailing: Text('${nfmt(transfersToChildren)} لتر',
+                  style: const TextStyle(color: Colors.orange, fontWeight: FontWeight.bold))),
+        ])),
         const Text('الحسابات الفرعية',
             style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
         ...children.map((c) => ListTile(
@@ -818,7 +873,7 @@ class SettingsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('الإعدادات')),
-        body:  ListView(children: [
+        body: const ListView(children: [
           ListTile(
               leading: Icon(Icons.info_outline),
               title: Text('هلال'),
